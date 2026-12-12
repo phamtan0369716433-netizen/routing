@@ -1,154 +1,150 @@
 import json
+from collections import namedtuple
+
 from router import Router
 from packet import Packet
 
+INFINITY = 64
+
+Route = namedtuple("Route", ["cost", "port", "via"])
+Link = namedtuple("Link", ["peer", "cost"])
+
 
 class DVrouter(Router):
-    """Distance Vector routing protocol with Poison Reverse."""
-
-    MAX_METRIC = 16
+    """Distance Vector với Poison Reverse."""
 
     def __init__(self, addr, heartbeat_time):
-        Router.__init__(self, addr)
+        super().__init__(addr)
         self.heartbeat_time = heartbeat_time
         self.last_heartbeat = 0
 
-        # port -> {"peer": str, "cost": int}
-        self.interfaces = {}
-        # peer_addr -> {dest_addr: metric}
-        self.neighbor_tables = {}
-        # dest_addr -> (total_cost, egress_port, next_peer)
-        self.routing_table = {self.addr: (0, None, None)}
+        self.links = {}          # port -> Link
+        self.peer_vectors = {}   # peer -> {dest: metric}
+        self.table = {addr: Route(0, None, None)}
 
+    # ------------------------------------------------------------------
+    # Các sự kiện từ mô phỏng
+    # ------------------------------------------------------------------
     def handle_packet(self, port, packet):
         if packet.is_traceroute:
-            entry = self.routing_table.get(packet.dst_addr)
-            if entry is not None:
-                _, egress_port, _ = entry
-                if egress_port is not None and egress_port != port:
-                    self.send(egress_port, packet)
+            self._forward_data(packet)
             return
 
-        if port not in self.interfaces:
+        link = self.links.get(port)
+        if link is None:
             return
 
-        try:
-            data = json.loads(packet.content)
-            vector = data.get("vector")
-            if not isinstance(vector, dict):
-                return
-        except (TypeError, ValueError, AttributeError):
+        vector = self._parse_vector(packet.content)
+        if vector is None:
             return
 
-        peer_addr = self.interfaces[port]["peer"]
-        self.neighbor_tables[peer_addr] = {
-            dst: int(metric) for dst, metric in vector.items()
-        }
-
-        if self._rebuild_table():
-            self._advertise_all()
+        self.peer_vectors[link.peer] = vector
+        if self._recompute():
+            self._broadcast()
 
     def handle_new_link(self, port, endpoint, cost):
-        previous_peer = None
-        if port in self.interfaces:
-            previous_peer = self.interfaces[port]["peer"]
+        old = self.links.get(port)
+        self.links[port] = Link(endpoint, cost)
 
-        self.interfaces[port] = {"peer": endpoint, "cost": cost}
+        if old is not None and old.peer != endpoint:
+            self._forget_if_orphan(old.peer)
 
-        if previous_peer is not None and previous_peer != endpoint:
-            self._drop_disconnected_peer(previous_peer)
-
-        if self._rebuild_table():
-            self._advertise_all()
+        self._recompute()
+        self._broadcast()
 
     def handle_remove_link(self, port):
-        info = self.interfaces.pop(port, None)
-        if info is None:
+        removed = self.links.pop(port, None)
+        if removed is None:
             return
 
-        self._drop_disconnected_peer(info["peer"])
-
-        if self._rebuild_table():
-            self._advertise_all()
+        self._forget_if_orphan(removed.peer)
+        if self._recompute():
+            self._broadcast()
 
     def handle_time(self, time_ms):
-        if time_ms - self.last_heartbeat >= self.heartbeat_time:
-            self.last_heartbeat = time_ms
-            self._advertise_all()
+        if time_ms - self.last_heartbeat < self.heartbeat_time:
+            return
+        self.last_heartbeat = time_ms
+        self._broadcast()
 
-    def _drop_disconnected_peer(self, peer_addr):
-        active_peers = {iface["peer"] for iface in self.interfaces.values()}
-        if peer_addr not in active_peers:
-            self.neighbor_tables.pop(peer_addr, None)
+    # ------------------------------------------------------------------
+    # Hàm phụ
+    # ------------------------------------------------------------------
+    def _forward_data(self, packet):
+        route = self.table.get(packet.dst_addr)
+        if route is not None and route.port is not None:
+            self.send(route.port, packet)
 
-    def _rebuild_table(self):
-        snapshot = {
-            dst: (val[0], val[1]) for dst, val in self.routing_table.items()
-        }
+    @staticmethod
+    def _parse_vector(content):
+        try:
+            raw = json.loads(content).get("vector")
+            if not isinstance(raw, dict):
+                return None
+            return {dest: int(metric) for dest, metric in raw.items()}
+        except (TypeError, ValueError, AttributeError):
+            return None
 
-        nodes = {self.addr}
-        for iface in self.interfaces.values():
-            nodes.add(iface["peer"])
-        for tbl in self.neighbor_tables.values():
-            nodes.update(tbl.keys())
+    def _forget_if_orphan(self, peer):
+        still_linked = any(l.peer == peer for l in self.links.values())
+        if not still_linked:
+            self.peer_vectors.pop(peer, None)
 
-        next_table = {self.addr: (0, None, None)}
+    def _known_destinations(self):
+        dests = {self.addr}
+        dests.update(l.peer for l in self.links.values())
+        for vec in self.peer_vectors.values():
+            dests.update(vec)
+        dests.discard(self.addr)
+        return dests
 
-        for target in nodes:
-            if target == self.addr:
-                continue
+    def _best_route(self, dest):
+        best = None
+        best_cost = INFINITY
 
-            chosen_cost = self.MAX_METRIC
-            chosen_port = None
-            chosen_peer = None
+        for port, link in self.links.items():
+            if link.peer == dest and link.cost < best_cost:
+                best_cost = link.cost
+                best = Route(link.cost, port, link.peer)
 
-            for port, iface in self.interfaces.items():
-                peer = iface["peer"]
-                link_cost = iface["cost"]
+            vec = self.peer_vectors.get(link.peer)
+            if vec is not None and dest in vec:
+                via_cost = link.cost + vec[dest]
+                if via_cost < best_cost:
+                    best_cost = via_cost
+                    best = Route(via_cost, port, link.peer)
 
-                # Trường hợp đích là láng giềng trực tiếp qua cổng này
-                if peer == target and link_cost < chosen_cost:
-                    chosen_cost = link_cost
-                    chosen_port = port
-                    chosen_peer = peer
+        return best
 
-                # Trường hợp đi gián tiếp qua vector của láng giềng
-                peer_vec = self.neighbor_tables.get(peer)
-                if peer_vec is not None and target in peer_vec:
-                    total = link_cost + peer_vec[target]
-                    if total < chosen_cost:
-                        chosen_cost = total
-                        chosen_port = port
-                        chosen_peer = peer
+    def _recompute(self):
+        """Tính lại bảng định tuyến; trả về True nếu có thay đổi."""
+        before = {d: (r.cost, r.port) for d, r in self.table.items()}
 
-            if chosen_cost < self.MAX_METRIC and chosen_port is not None:
-                next_table[target] = (chosen_cost, chosen_port, chosen_peer)
+        fresh = {self.addr: Route(0, None, None)}
+        for dest in self._known_destinations():
+            route = self._best_route(dest)
+            if route is not None:
+                fresh[dest] = route
+        self.table = fresh
 
-        self.routing_table = next_table
-        updated_snapshot = {
-            dst: (val[0], val[1]) for dst, val in self.routing_table.items()
-        }
-        return snapshot != updated_snapshot
+        after = {d: (r.cost, r.port) for d, r in self.table.items()}
+        return before != after
 
-    def _advertise_all(self):
-        for port, iface in self.interfaces.items():
-            peer = iface["peer"]
-            outgoing_vec = {}
+    def _vector_for(self, peer):
+        vec = {}
+        for dest, route in self.table.items():
+            poisoned = route.via == peer and dest != peer
+            vec[dest] = INFINITY if poisoned else route.cost
+        return vec
 
-            for dst, (cost, _, next_hop) in self.routing_table.items():
-                # Poison Reverse: ẩn tuyến đường nếu nút kế tiếp chính là peer nhận tin
-                if next_hop == peer and dst != peer:
-                    outgoing_vec[dst] = self.MAX_METRIC
-                else:
-                    outgoing_vec[dst] = cost
-
-            body = json.dumps({"vector": outgoing_vec})
-            pkt = Packet(Packet.ROUTING, self.addr, peer, body)
-            self.send(port, pkt)
+    def _broadcast(self):
+        for port, link in self.links.items():
+            payload = json.dumps({"vector": self._vector_for(link.peer)})
+            self.send(port, Packet(Packet.ROUTING, self.addr, link.peer, payload))
 
     def debug_string(self):
-        rows = [f"[DV] Router {self.addr}"]
-        for dst in sorted(self.routing_table):
-            cost, port, peer = self.routing_table[dst]
-            rows.append(f"  {dst}: cost={cost}, port={port}, next={peer}")
-        return "\n".join(rows)
+        lines = [f"[DV] Router {self.addr}"]
+        for dest in sorted(self.table):
+            r = self.table[dest]
+            lines.append(f"  {dest}: cost={r.cost}, port={r.port}, next={r.via}")
+        return "\n".join(lines)
